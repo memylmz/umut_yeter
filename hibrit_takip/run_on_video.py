@@ -185,7 +185,8 @@ def main() -> None:
                     help="YOLO cihazı: '0' (NVIDIA GPU), 'mps' (Apple GPU) veya 'cpu'. Boşsa otomatik")
     ap.add_argument("--ostrack-device", default="auto", choices=["auto", "cuda", "mps", "cpu"],
                     help="OSTrack cihazı. auto: CUDA > Apple GPU (MPS) > CPU")
-    ap.add_argument("--half", action="store_true", help="YOLO FP16 (sadece NVIDIA GPU'da)")
+    ap.add_argument("--half", action="store_true",
+                    help="YOLO ve OSTrack'i FP16 çalıştır (GPU'da: CUDA veya MPS; CPU'da FP32 kalır)")
     ap.add_argument("--csv", default="sonuclar.csv")
     ap.add_argument("--out-video", default=None)
     ap.add_argument("--max-frames", type=int, default=None, help="Hızlı deneme için kare sınırı")
@@ -215,10 +216,14 @@ def main() -> None:
         weights = None
     weights = weights or default_weights()
     print(f"YOLO modeli: {weights}")
-    sot = OSTrackWrapper(args.ostrack_root, param_name=args.ostrack_param, device=args.ostrack_device)
+    sot = OSTrackWrapper(args.ostrack_root, param_name=args.ostrack_param, device=args.ostrack_device,
+                         half=args.half)
     yolo_device = args.device or auto_yolo_device()
-    half = args.half and yolo_device not in ("cpu", "mps")
-    print(f"Cihazlar: YOLO={yolo_device}, OSTrack={sot.device}")
+    half = args.half and yolo_device != "cpu"  # FP16: NVIDIA GPU ve Apple GPU (MPS); CPU'da FP32
+    if args.half and not half:
+        print("Uyarı: YOLO CPU'da çalışıyor, FP16 kapatıldı (FP32).")
+    print(f"Cihazlar: YOLO={yolo_device} ({'FP16' if half else 'FP32'}), "
+          f"OSTrack={sot.device} ({'FP16' if sot.half else 'FP32'})")
     detector = UltralyticsDetector(weights, imgsz=args.imgsz, classes=args.classes,
                                    device=yolo_device, half=half)
     tracker = HybridTracker(detector, sot, params)

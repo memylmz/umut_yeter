@@ -281,9 +281,11 @@ class OSTrackWrapper:
         tracker_name: str = "ostrack",
         param_name: str = "vitb_256_mae_ce_32x4_ep300",
         device: str = "auto",
+        half: bool = False,
     ) -> None:
         """device: auto | cuda | mps (Apple GPU) | cpu. Cihaz seçimi için OSTrack'e
-        prepare_ostrack.py uygulanmış olmalı; uygulanmamışsa OSTrack sadece CUDA ile çalışır."""
+        prepare_ostrack.py uygulanmış olmalı; uygulanmamışsa OSTrack sadece CUDA ile çalışır.
+        half: True ise ağ FP16 çalışır (sadece GPU'da; CPU'da otomatik FP32'ye döner)."""
         # MPS'te desteklenmeyen nadir işlemler CPU'ya düşsün (torch importundan önce ayarlanmalı)
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         os.environ["OSTRACK_DEVICE"] = device
@@ -318,6 +320,42 @@ class OSTrackWrapper:
         params.param_name = param_name
         self._tracker = t.create_tracker(params)
         self._warned_no_score = False
+        self.half = bool(half)
+        if self.half and self.device == "cpu":
+            logger.warning("FP16 CPU'da desteklenmiyor/yavaş; OSTrack FP32 çalışacak.")
+            self.half = False
+        if self.half:
+            self._enable_fp16()
+        logger.info("OSTrack hassasiyeti: %s", "FP16" if self.half else "FP32")
+
+    def _enable_fp16(self) -> None:
+        """OSTrack ağını FP16'ya çevirir. OSTrack koduna dokunmadan, ağın forward'ı sarılır:
+        girdiler FP16'ya çevrilir, çıktılar FP32'ye geri alınır (Hann penceresi, skor ve
+        kutu hesabı FP32'de kalır, hassasiyet kaybı ağın içiyle sınırlı kalır)."""
+        import torch
+
+        def to_float(o):
+            if torch.is_tensor(o):
+                return o.float() if o.is_floating_point() else o
+            if isinstance(o, dict):
+                return {k: to_float(v) for k, v in o.items()}
+            if isinstance(o, (list, tuple)):
+                return type(o)(to_float(v) for v in o)
+            return o
+
+        net = self._tracker.network
+        net.half()  # ağırlıklar FP16: bellek yarıya iner
+        orig_forward = net.forward
+        dev_type = torch.device(self.device).type
+
+        def forward_fp16(template, search, **kw):
+            # OSTrack içinde FP32 oluşturulan ara tensörler var (aday eleme sonrası token geri
+            # yerleştirme vb.); autocast her katmana girdiyi doğru tipte verir.
+            with torch.autocast(device_type=dev_type, dtype=torch.float16):
+                out = orig_forward(template=template.half(), search=search.half(), **kw)
+            return to_float(out)
+
+        net.forward = forward_fp16
 
     def init(self, frame_bgr: np.ndarray, box: Box) -> None:
         """Template'i verilen kutuyla başlatır (yeniden başlatma için de kullanılır)."""
